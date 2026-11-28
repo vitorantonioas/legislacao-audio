@@ -20,7 +20,7 @@ import re
 import sys
 import urllib.request
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString
 
 VOZ_PADRAO = "pt-BR-AntonioNeural"
 PASTA_AUDIOS = "audios"
@@ -47,25 +47,60 @@ def ler_html(origem):
 # ---------------------------------------------------------------- estrutura
 
 BLOCOS = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "td"]
-RE_TITULO = re.compile(r"^T[ÍI]TULO\s+([IVXLC]+(?:-[A-Z])?)\b\s*(.*)$", re.I)
-RE_CAPITULO = re.compile(r"^CAP[ÍI]TULO\s+([IVXLC]+(?:-[A-Z])?)\b\s*(.*)$", re.I)
+# Só em maiúsculas: "Capítulo II-A da Lei nº ..." no meio do texto não é cabeçalho.
+RE_TITULO = re.compile(r"^T[ÍI]TULO\s+([IVXLC]+(?:-[A-Z])?)\b\s*(.*)$")
+RE_CAPITULO = re.compile(r"^CAP[ÍI]TULO\s+([IVXLC]+(?:-[A-Z])?)\b\s*(.*)$")
 RE_FIM = re.compile(r"^Bras[íi]lia,\s+\d")
+RE_FIM_FRASE = re.compile(r"[.;:!?)\]\"”]$")
+RE_INICIO = re.compile(r"^(Arts?\.|§|Par[áa]grafo|[IVXLC]+\s*[-–—]|[a-z]\)|\d+\.\s|T[ÍI]TULO|CAP[ÍI]TULO|"
+                       r"(SUB)?SE[ÇC][ÃA]O|LIVRO|Bras[íi]lia|\()")
 
 
 def blocos_de_texto(html):
     soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style"]):
+    # texto riscado = redação antiga (não vigente) nas leis compiladas do Planalto
+    for tag in soup(["script", "style", "strike", "s", "del"]):
         tag.decompose()
-    for el in soup.find_all(BLOCOS):
-        if el.find(BLOCOS):          # evita contar texto de blocos aninhados duas vezes
-            continue
-        for br in el.find_all("br"):
-            br.replace_with("\n")
-        txt = el.get_text().replace("\xa0", " ")
+    for tag in soup.find_all(style=re.compile(r"line-through", re.I)):
+        tag.decompose()
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
+
+    # O HTML do Planalto costuma ter <p> sem fechamento, e o parser aninha um
+    # parágrafo dentro do outro. Por isso cada trecho de texto vai para o seu
+    # bloco mais próximo, na ordem do documento: nada some e nada se repete.
+    def linhas_de(trechos):
+        txt = "".join(trechos).replace("\xa0", " ")
         linhas = [re.sub(r"\s+", " ", l).strip() for l in txt.split("\n")]
-        linhas = [l for l in linhas if l]
-        if linhas:
+        return [l for l in linhas if l]
+
+    def pedacos():
+        atual, trechos = None, []
+        for s in soup.find_all(string=True):
+            if type(s) is not NavigableString:   # comentários, doctype etc.
+                continue
+            bloco = s.find_parent(BLOCOS)
+            if bloco is not atual:
+                if linhas := linhas_de(trechos):
+                    yield linhas
+                atual, trechos = bloco, []
+            trechos.append(str(s))
+        if linhas := linhas_de(trechos):
             yield linhas
+
+    # Tags quebradas também partem uma frase em dois blocos; junta de volta
+    # quando o bloco anterior não terminou e o seguinte não abre outro dispositivo.
+    anterior = None
+    for linhas in pedacos():
+        if anterior and not RE_FIM_FRASE.search(anterior[-1]) and not RE_INICIO.match(linhas[0]):
+            anterior[-1] += " " + linhas[0]
+            anterior += linhas[1:]
+            continue
+        if anterior:
+            yield anterior
+        anterior = linhas
+    if anterior:
+        yield anterior
 
 
 def limpar_nome(n):
@@ -155,6 +190,8 @@ def romanos_apos_palavra(texto):
 def para_fala(t):
     # notas de alteração legislativa
     t = re.sub(r"(\d)(?:\.\s?o|°|o)(?=[\s.,;:)\-]|$)", r"\1º", t)
+    t = re.sub(r"(\d)º-([A-Z])\b", r"\1-\2º", t)       # "6º-A" -> "6-Aº"
+    t = re.sub(r"(\d)\s*m\s*2\b", r"\1 m²", t)          # "60 m<sup>2</sup>"
     t = re.sub(r"\(\s*Revogad[oa][^)]*(?:\)|$)", " Revogado. ", t, flags=re.I)
     t = re.sub(r"\(\s*Vetad[oa][^)]*(?:\)|$)", " Vetado. ", t, flags=re.I)
     t = re.sub(rf"\(\s*(?:{NOTAS})[^)]*(?:\)|$)", " ", t, flags=re.I)
@@ -163,6 +200,11 @@ def para_fala(t):
     t = re.sub(r"[;:,]\s*$", ".", t) if re.search(r"(Revogado|Vetado)[;:,]\s*$", t) else t
 
     # dispositivo no início do parágrafo
+    m = re.match(r"^(SUB)?SE[ÇC][ÃA]O\s+([IVXLC]+)\b\s*(.*)$", t, re.I)
+    if m:
+        nome = m.group(3).strip(" .")
+        nome = nome.capitalize() if nome.isupper() else nome
+        return f"{'Subseção' if m.group(1) else 'Seção'} {romano(m.group(2).upper())}. {nome}."
     t = re.sub(r"^([IVXLC]+)\s*[-–—]\s*", lambda m: f"Inciso {romano(m.group(1))}: ", t)
     t = re.sub(r"^Par[áa]grafo [úu]nico\.?\s*", "Parágrafo único. ", t)
 
@@ -173,15 +215,15 @@ def para_fala(t):
         suf = " " + suf.strip("-–") if suf else ""
         return f"{palavra} {num}{suf}"
     t = re.sub(r"\bArts?\.\s*", lambda m: "Artigos " if m.group(0).startswith("Arts") else "Art. ", t)
-    t = re.sub(r"\bArt\.\s*([\d.]+)(-[A-Z]\b)?(º|o\b)?\.?",
+    t = re.sub(r"\bArt\.\s*([\d.]+)(-[A-Z](?![a-zà-ÿ]))?(º|o\b)?\.?",
                lambda m: art(m, "Artigo") + ".", t)
     t = re.sub(r"^((?:Artigo) [^.]+\.)\s*[-–—]\s*", r"\1 ", t)
     t = re.sub(r"\barts\.\s*", "artigos ", t)
-    t = re.sub(r"\bart\.\s*([\d.]+)(-[A-Z]\b)?(º)?", lambda m: art(m, "artigo"), t)
-    t = re.sub(r"^§\s*([\d.]+)(-[A-Z]\b)?(º)?\.?", lambda m: art(m, "Parágrafo") + ".", t)
+    t = re.sub(r"\bart\.\s*([\d.]+)(-[A-Z](?![a-zà-ÿ]))?(º)?", lambda m: art(m, "artigo"), t)
+    t = re.sub(r"^§\s*([\d.]+)(-[A-Z](?![a-zà-ÿ]))?(º)?\.?", lambda m: art(m, "Parágrafo") + ".", t)
     t = re.sub(r"^(Parágrafo [^.]+\.)\s*[-–—]\s*", r"\1 ", t)
     t = re.sub(r"§§\s*", "parágrafos ", t)
-    t = re.sub(r"§\s*([\d.]+)(-[A-Z]\b)?(º)?", lambda m: art(m, "parágrafo"), t)
+    t = re.sub(r"§\s*([\d.]+)(-[A-Z](?![a-zà-ÿ]))?(º)?", lambda m: art(m, "parágrafo"), t)
 
     # ordinais e abreviações
     t = re.sub(r"\b([1-9])º", lambda m: ORD_M[int(m.group(1))], t)
